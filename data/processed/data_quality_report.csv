@@ -1,0 +1,8 @@
+file_name,total_records,total_columns,duplicate_records,missing_values
+departments.csv,8,2,0,0
+doctors.csv,12,3,0,0
+patients.csv,1000,5,0,0
+appointments.csv,5000,8,0,0
+admissions.csv,800,7,0,0
+billing.csv,4000,6,0,0
+lab_reports.csv,3000,7,0,0
