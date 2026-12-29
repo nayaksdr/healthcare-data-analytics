@@ -30,16 +30,6 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine.url import URL
-from sqlalchemy import (
-    create_engine,
-    text,
-    inspect,
-    MetaData,
-    Table,
-    insert
-)
-from sqlalchemy.engine.url import URL
-
 
 
 # --------------------------------------------------
@@ -48,6 +38,17 @@ from sqlalchemy.engine.url import URL
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 RAW_DIR = BASE_DIR / "data" / "raw"
+INCOMING_DIR = BASE_DIR / "data" / "incoming"
+PROCESSED_DIR = BASE_DIR / "data" / "processed"
+REJECTED_DIR = BASE_DIR / "data" / "rejected"
+
+for directory in [
+    RAW_DIR,
+    INCOMING_DIR,
+    PROCESSED_DIR,
+    REJECTED_DIR
+]:
+    directory.mkdir(parents=True, exist_ok=True)
 ENV_FILE = BASE_DIR / ".env"
 
 load_dotenv(ENV_FILE)
@@ -156,24 +157,29 @@ DATASETS = [
 # 4. EXTRACT CSV DATA
 # --------------------------------------------------
 
-def extract_data(file_name):
+def extract_data(file_path):
 
-    file_path = RAW_DIR / file_name
+    file_path = Path(file_path)
+
+    # Preserve backward compatibility with existing tests
+    if not file_path.is_absolute():
+        file_path = RAW_DIR / file_path
 
     if not file_path.exists():
         raise FileNotFoundError(
             f"CSV file not found: {file_path}"
         )
 
+    if file_path.suffix.lower() != ".csv":
+        raise ValueError("Only CSV files are supported.")
+
     df = pd.read_csv(file_path)
 
-    print(f"\nReading: {file_name}")
+    print(f"\nReading: {file_path.name}")
     print(f"Records found: {len(df)}")
     print(f"Columns: {list(df.columns)}")
 
     return df
-
-
 # --------------------------------------------------
 # 5. TRANSFORM AND CLEAN DATA
 # --------------------------------------------------
@@ -446,7 +452,7 @@ def load_data(connection, df, table_name):
 # 8. RUN ETL PIPELINE
 # --------------------------------------------------
 
-def run_pipeline(refresh=False):
+def run_pipeline(refresh=False, input_files=None):
 
     start_time = time.perf_counter()
     run_timestamp = datetime.now().astimezone().isoformat()
@@ -455,7 +461,6 @@ def run_pipeline(refresh=False):
     records_transformed = 0
     records_inserted = 0
     records_skipped = 0
-    current_records = 0
 
     status = "FAILED"
     error_message = ""
@@ -467,6 +472,47 @@ def run_pipeline(refresh=False):
 
     try:
 
+        # Never allow destructive refresh for uploaded files
+        if refresh and input_files:
+            raise ValueError(
+                "Refresh mode is not allowed for uploaded files."
+            )
+
+        # Select datasets
+        if input_files is None:
+
+            selected_datasets = DATASETS.copy()
+
+        else:
+
+            valid_tables = {
+                item["table"] for item in DATASETS
+            }
+
+            unknown_tables = (
+                set(input_files.keys()) - valid_tables
+            )
+
+            if unknown_tables:
+                raise ValueError(
+                    f"Unknown target tables: {unknown_tables}"
+                )
+
+            selected_datasets = [
+                {
+                    "file": Path(input_files[item["table"]]).name,
+                    "table": item["table"],
+                    "source": Path(input_files[item["table"]])
+                }
+                for item in DATASETS
+                if item["table"] in input_files
+            ]
+
+            if not selected_datasets:
+                raise ValueError(
+                    "No valid datasets supplied."
+                )
+
         engine = get_database_engine()
 
         with engine.connect() as connection:
@@ -476,7 +522,7 @@ def run_pipeline(refresh=False):
 
         inspector = inspect(engine)
 
-        for dataset in DATASETS:
+        for dataset in selected_datasets:
 
             table_name = dataset["table"]
 
@@ -488,9 +534,9 @@ def run_pipeline(refresh=False):
                     f"Table missing: {table_name}"
                 )
 
-        logger.info("All PostgreSQL tables verified.")
+        logger.info("Target PostgreSQL tables verified.")
 
-        # One atomic transaction for all datasets
+        # All selected datasets load in one transaction
         with engine.begin() as connection:
 
             if refresh:
@@ -501,7 +547,7 @@ def run_pipeline(refresh=False):
 
                 table_names = ", ".join(
                     f'public."{item["table"]}"'
-                    for item in DATASETS
+                    for item in selected_datasets
                 )
 
                 connection.execute(
@@ -511,39 +557,34 @@ def run_pipeline(refresh=False):
                     )
                 )
 
-            # Process datasets in parent-before-child order
-            for dataset in DATASETS:
+            for dataset in selected_datasets:
 
                 file_name = dataset["file"]
                 table_name = dataset["table"]
 
-                logger.info("Processing dataset: %s", file_name)
-
-                # EXTRACT
-                df = extract_data(file_name)
-
-                extracted_count = len(df)
-                records_extracted += extracted_count
-                current_records = extracted_count
-
                 logger.info(
-                    "Extracted %s records from %s",
-                    extracted_count,
-                    file_name
-                )
-
-                # TRANSFORM
-                df = transform_data(df, table_name)
-
-                transformed_count = len(df)
-                records_transformed += transformed_count
-                current_records = transformed_count
-
-                logger.info(
-                    "Transformed %s records for %s",
-                    transformed_count,
+                    "Processing %s for table %s",
+                    file_name,
                     table_name
                 )
+
+                # EXTRACT
+                source_path = dataset.get(
+                    "source",
+                    RAW_DIR / file_name
+                )
+
+                df = extract_data(source_path)
+
+                records_extracted += len(df)
+
+                # TRANSFORM
+                df = transform_data(
+                    df,
+                    table_name
+                )
+
+                records_transformed += len(df)
 
                 # VALIDATE
                 df = validate_table_structure(
@@ -553,28 +594,22 @@ def run_pipeline(refresh=False):
                 )
 
                 # INCREMENTAL LOAD
-                load_result = load_data(
+                result = load_data(
                     connection,
                     df,
                     table_name
                 )
 
-                inserted = load_result["inserted"]
-                skipped = load_result["skipped"]
-
-                records_inserted += inserted
-                records_skipped += skipped
+                records_inserted += result["inserted"]
+                records_skipped += result["skipped"]
 
                 logger.info(
                     "%s | Inserted: %s | Skipped: %s",
                     table_name,
-                    inserted,
-                    skipped
+                    result["inserted"],
+                    result["skipped"]
                 )
 
-                current_records = 0
-
-        # Transaction committed
         status = "SUCCESS"
 
         logger.info(
@@ -604,7 +639,6 @@ def run_pipeline(refresh=False):
             records_loaded = records_inserted
             failed_records = 0
         else:
-            # The atomic transaction rolls back all inserts.
             records_loaded = 0
             failed_records = records_transformed
 
@@ -631,7 +665,6 @@ def run_pipeline(refresh=False):
         logger.info("Records skipped: %s", records_skipped)
         logger.info("Failed/rolled-back records: %s", failed_records)
         logger.info("Execution duration: %s seconds", duration)
-
         logger.info("=" * 60)
 
     if status == "FAILED":
@@ -640,7 +673,6 @@ def run_pipeline(refresh=False):
         )
 
     return report
-
 # --------------------------------------------------
 # WRITE ETL EXECUTION REPORT
 # --------------------------------------------------
