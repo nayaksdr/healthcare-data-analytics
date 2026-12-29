@@ -1,0 +1,10 @@
+﻿Table,Check,Failed Records,Status
+patients,Missing Patient ID,0,PASS
+patients,Duplicate Patient ID,0,PASS
+appointments,Invalid Patient Reference,0,PASS
+admissions,Invalid Admission Dates,0,PASS
+admissions,Invalid Patient Reference,0,PASS
+billing,Negative Billing Amount,0,PASS
+billing,Invalid Patient Reference,0,PASS
+lab_reports,Negative Turnaround,0,PASS
+lab_reports,Invalid Patient Reference,0,PASS
