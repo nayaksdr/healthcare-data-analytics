@@ -21,7 +21,15 @@ from datetime import datetime
 
 import pandas as pd
 from dotenv import load_dotenv
-
+from sqlalchemy import (
+    create_engine,
+    text,
+    inspect,
+    MetaData,
+    Table
+)
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.engine.url import URL
 from sqlalchemy import (
     create_engine,
     text,
@@ -343,9 +351,53 @@ def load_data(connection, df, table_name):
         autoload_with=connection
     )
 
-    # Convert Pandas missing values (NaN/NaT) to Python None.
-    # Convert Pandas Timestamp values to Python datetime.
-    clean_df = df.astype(object).where(pd.notna(df), None)
+    # Discover the table's primary key
+    inspector = inspect(connection)
+
+    pk_info = inspector.get_pk_constraint(
+        table_name,
+        schema="public"
+    )
+
+    pk_columns = pk_info.get("constrained_columns") or []
+
+    if len(pk_columns) != 1:
+        raise ValueError(
+            f"{table_name}: Expected one primary-key column, "
+            f"found {pk_columns}"
+        )
+
+    primary_key = pk_columns[0]
+
+    if primary_key not in df.columns:
+        raise ValueError(
+            f"{table_name}: Primary-key column "
+            f"'{primary_key}' is missing from CSV"
+        )
+
+    # Remove duplicate primary keys within this input batch.
+    # Keep the last occurrence.
+    original_count = len(df)
+
+    df = df.drop_duplicates(
+        subset=[primary_key],
+        keep="last"
+    ).copy()
+
+    duplicate_pk_count = original_count - len(df)
+
+    if duplicate_pk_count:
+        logger.warning(
+            "%s: Removed %s duplicate primary-key rows from CSV",
+            table_name,
+            duplicate_pk_count
+        )
+
+    # Convert NaN/NaT values to None
+    clean_df = df.astype(object).where(
+        pd.notna(df),
+        None
+    )
 
     records = clean_df.to_dict(orient="records")
 
@@ -354,44 +406,44 @@ def load_data(connection, df, table_name):
             f"No records available to load into {table_name}"
         )
 
-    # Bulk insert in batches
     batch_size = 500
-    total_loaded = 0
-
-    insert_statement = insert(table)
+    inserted_count = 0
 
     for start in range(0, len(records), batch_size):
 
         batch = records[start:start + batch_size]
 
-        connection.execute(
-            insert_statement,
-            batch
+        statement = pg_insert(table).values(batch)
+
+        statement = statement.on_conflict_do_nothing(
+            index_elements=[table.c[primary_key]]
         )
 
-        total_loaded += len(batch)
+        result = connection.execute(statement)
+
+        inserted_count += max(result.rowcount or 0, 0)
+
+    skipped_count = original_count - inserted_count
+
+    logger.info(
+        "%s | Inserted: %s | Skipped: %s",
+        table_name,
+        inserted_count,
+        skipped_count
+    )
 
     print(
-        f"Successfully loaded {total_loaded} records "
-        f"into {table_name}"
+        f"{table_name}: Inserted={inserted_count}, "
+        f"Skipped={skipped_count}"
     )
-    
-    logger.info(
-        "Successfully loaded %s records into %s",
-        total_loaded,
-        table_name
-    )
-    
-    return total_loaded
 
+    return {
+        "inserted": inserted_count,
+        "skipped": skipped_count
+    }
 
 # --------------------------------------------------
 # 8. RUN ETL PIPELINE
-# --------------------------------------------------
-
-
-# --------------------------------------------------
-# RUN ETL PIPELINE WITH MONITORING
 # --------------------------------------------------
 
 def run_pipeline(refresh=False):
@@ -401,12 +453,12 @@ def run_pipeline(refresh=False):
 
     records_extracted = 0
     records_transformed = 0
-    attempted_loaded = 0
+    records_inserted = 0
+    records_skipped = 0
     current_records = 0
 
     status = "FAILED"
     error_message = ""
-
     engine = None
 
     logger.info("=" * 60)
@@ -415,7 +467,6 @@ def run_pipeline(refresh=False):
 
     try:
 
-        # Step 1: Database connection
         engine = get_database_engine()
 
         with engine.connect() as connection:
@@ -423,7 +474,6 @@ def run_pipeline(refresh=False):
 
         logger.info("PostgreSQL connection successful.")
 
-        # Step 2: Verify all target tables
         inspector = inspect(engine)
 
         for dataset in DATASETS:
@@ -440,13 +490,13 @@ def run_pipeline(refresh=False):
 
         logger.info("All PostgreSQL tables verified.")
 
-        # Step 3: Execute one atomic transaction
+        # One atomic transaction for all datasets
         with engine.begin() as connection:
 
             if refresh:
 
                 logger.warning(
-                    "Refresh mode enabled. Existing records will be cleared."
+                    "REFRESH ENABLED: Existing records will be deleted."
                 )
 
                 table_names = ", ".join(
@@ -461,46 +511,19 @@ def run_pipeline(refresh=False):
                     )
                 )
 
-            else:
-
-                # Protect existing database records
-                for dataset in DATASETS:
-
-                    table_name = dataset["table"]
-
-                    count = connection.execute(
-                        text(
-                            f'SELECT COUNT(*) '
-                            f'FROM public."{table_name}"'
-                        )
-                    ).scalar_one()
-
-                    if count > 0:
-                        raise ValueError(
-                            f"Table {table_name} already contains "
-                            f"{count} records. Loading stopped. "
-                            "Use refresh only when replacement is intended."
-                        )
-
-            # Step 4: Process all datasets
+            # Process datasets in parent-before-child order
             for dataset in DATASETS:
 
                 file_name = dataset["file"]
                 table_name = dataset["table"]
 
-                current_records = 0
-
-                logger.info(
-                    "Processing dataset: %s",
-                    file_name
-                )
+                logger.info("Processing dataset: %s", file_name)
 
                 # EXTRACT
                 df = extract_data(file_name)
 
                 extracted_count = len(df)
                 records_extracted += extracted_count
-
                 current_records = extracted_count
 
                 logger.info(
@@ -510,14 +533,10 @@ def run_pipeline(refresh=False):
                 )
 
                 # TRANSFORM
-                df = transform_data(
-                    df,
-                    table_name
-                )
+                df = transform_data(df, table_name)
 
                 transformed_count = len(df)
                 records_transformed += transformed_count
-
                 current_records = transformed_count
 
                 logger.info(
@@ -533,24 +552,29 @@ def run_pipeline(refresh=False):
                     df
                 )
 
-                # LOAD
-                loaded_count = load_data(
+                # INCREMENTAL LOAD
+                load_result = load_data(
                     connection,
                     df,
                     table_name
                 )
 
-                attempted_loaded += loaded_count
+                inserted = load_result["inserted"]
+                skipped = load_result["skipped"]
+
+                records_inserted += inserted
+                records_skipped += skipped
 
                 logger.info(
-                    "Loaded %s records into %s",
-                    loaded_count,
-                    table_name
+                    "%s | Inserted: %s | Skipped: %s",
+                    table_name,
+                    inserted,
+                    skipped
                 )
 
                 current_records = 0
 
-        # Transaction committed successfully
+        # Transaction committed
         status = "SUCCESS"
 
         logger.info(
@@ -576,15 +600,13 @@ def run_pipeline(refresh=False):
             2
         )
 
-        # If the transaction fails, none of its inserts are committed.
         if status == "SUCCESS":
-            records_loaded = attempted_loaded
+            records_loaded = records_inserted
             failed_records = 0
         else:
+            # The atomic transaction rolls back all inserts.
             records_loaded = 0
-            failed_records = (
-                attempted_loaded + current_records
-            )
+            failed_records = records_transformed
 
         report = {
             "run_timestamp": run_timestamp,
@@ -593,6 +615,7 @@ def run_pipeline(refresh=False):
             "records_extracted": records_extracted,
             "records_transformed": records_transformed,
             "records_loaded": records_loaded,
+            "skipped_records": records_skipped,
             "failed_records": failed_records,
             "refresh_mode": refresh,
             "error_message": error_message
@@ -604,7 +627,8 @@ def run_pipeline(refresh=False):
         logger.info("Status: %s", status)
         logger.info("Records extracted: %s", records_extracted)
         logger.info("Records transformed: %s", records_transformed)
-        logger.info("Records committed: %s", records_loaded)
+        logger.info("Records inserted: %s", records_loaded)
+        logger.info("Records skipped: %s", records_skipped)
         logger.info("Failed/rolled-back records: %s", failed_records)
         logger.info("Execution duration: %s seconds", duration)
 
@@ -624,16 +648,17 @@ def run_pipeline(refresh=False):
 def write_execution_report(report):
 
     fieldnames = [
-        "run_timestamp",
-        "status",
-        "duration_seconds",
-        "records_extracted",
-        "records_transformed",
-        "records_loaded",
-        "failed_records",
-        "refresh_mode",
-        "error_message"
-    ]
+    "run_timestamp",
+    "status",
+    "duration_seconds",
+    "records_extracted",
+    "records_transformed",
+    "records_loaded",
+    "skipped_records",
+    "failed_records",
+    "refresh_mode",
+    "error_message"
+]
 
     file_exists = REPORT_FILE.exists()
 
