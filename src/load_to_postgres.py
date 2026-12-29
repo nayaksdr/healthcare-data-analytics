@@ -13,6 +13,12 @@ import sys
 import argparse
 from pathlib import Path
 
+import csv
+import logging
+import time
+
+from datetime import datetime
+
 import pandas as pd
 from dotenv import load_dotenv
 
@@ -27,6 +33,7 @@ from sqlalchemy import (
 from sqlalchemy.engine.url import URL
 
 
+
 # --------------------------------------------------
 # 1. PROJECT CONFIGURATION
 # --------------------------------------------------
@@ -37,6 +44,49 @@ ENV_FILE = BASE_DIR / ".env"
 
 load_dotenv(ENV_FILE)
 
+
+# --------------------------------------------------
+# ETL LOGGING AND MONITORING CONFIGURATION
+# --------------------------------------------------
+
+LOG_DIR = BASE_DIR / "logs"
+REPORT_DIR = BASE_DIR / "reports"
+
+LOG_FILE = LOG_DIR / "etl_pipeline.log"
+REPORT_FILE = REPORT_DIR / "etl_execution_report.csv"
+
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+REPORT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def get_etl_logger():
+
+    logger = logging.getLogger("healthcare_etl")
+    logger.setLevel(logging.INFO)
+
+    if not logger.handlers:
+
+        formatter = logging.Formatter(
+            "%(asctime)s | %(levelname)s | %(message)s"
+        )
+
+        file_handler = logging.FileHandler(
+            LOG_FILE,
+            encoding="utf-8"
+        )
+
+        console_handler = logging.StreamHandler()
+
+        file_handler.setFormatter(formatter)
+        console_handler.setFormatter(formatter)
+
+        logger.addHandler(file_handler)
+        logger.addHandler(console_handler)
+
+    return logger
+
+
+logger = get_etl_logger()
 
 # --------------------------------------------------
 # 2. DATABASE CONNECTION
@@ -120,21 +170,31 @@ def extract_data(file_name):
 # 5. TRANSFORM AND CLEAN DATA
 # --------------------------------------------------
 
+
 def transform_data(df, table_name):
+
+    # Step 1: Validate empty dataset FIRST
+    if df is None or df.empty:
+        raise ValueError(
+            f"{table_name} dataset is empty"
+        )
 
     df = df.copy()
 
-    # Clean column names
+    # Step 2: Clean column names
     df.columns = df.columns.str.strip()
 
-    # Remove duplicate records
+    # Step 3: Remove duplicate records
     duplicate_count = df.duplicated().sum()
 
     if duplicate_count > 0:
-        print(f"Removing {duplicate_count} duplicate records")
+        print(
+            f"Removing {duplicate_count} duplicate records"
+        )
+
         df = df.drop_duplicates().copy()
 
-    # Date-only columns in PostgreSQL
+    # Step 4: Convert date-only columns
     date_columns = {
         "patients": ["registration_date"],
         "appointments": ["appointment_date"],
@@ -145,16 +205,16 @@ def transform_data(df, table_name):
         "billing": ["bill_date"]
     }
 
-    # Convert date-only fields
     for column in date_columns.get(table_name, []):
 
         if column in df.columns:
+
             df[column] = pd.to_datetime(
                 df[column],
                 errors="raise"
             ).dt.date
 
-    # Timestamp columns in PostgreSQL
+    # Step 5: Convert timestamp columns
     timestamp_columns = {
         "lab_reports": [
             "sample_collected_at",
@@ -162,28 +222,29 @@ def transform_data(df, table_name):
         ]
     }
 
-    # Preserve both date and time
     for column in timestamp_columns.get(table_name, []):
 
         if column in df.columns:
+
             df[column] = pd.to_datetime(
                 df[column],
                 errors="raise"
             )
 
-    # Validate empty dataset
-    if df.empty:
-        raise ValueError(
-            f"{table_name} dataset is empty"
-        )
+    # Step 6: Count missing values
+    missing_count = int(
+        df.isnull().sum().sum()
+    )
 
-    missing_count = int(df.isnull().sum().sum())
+    print(
+        f"Missing values found: {missing_count}"
+    )
 
-    print(f"Missing values found: {missing_count}")
-    print(f"Records after transformation: {len(df)}")
+    print(
+        f"Records after transformation: {len(df)}"
+    )
 
     return df
-
 
 # --------------------------------------------------
 # 6. VALIDATE POSTGRESQL TABLE STRUCTURE
@@ -314,28 +375,55 @@ def load_data(connection, df, table_name):
         f"Successfully loaded {total_loaded} records "
         f"into {table_name}"
     )
+    
+    logger.info(
+        "Successfully loaded %s records into %s",
+        total_loaded,
+        table_name
+    )
+    
+    return total_loaded
 
 
 # --------------------------------------------------
 # 8. RUN ETL PIPELINE
 # --------------------------------------------------
 
+
+# --------------------------------------------------
+# RUN ETL PIPELINE WITH MONITORING
+# --------------------------------------------------
+
 def run_pipeline(refresh=False):
 
-    print("\nHEALTHCARE ETL PIPELINE STARTED")
-    print("=" * 50)
+    start_time = time.perf_counter()
+    run_timestamp = datetime.now().astimezone().isoformat()
 
-    engine = get_database_engine()
+    records_extracted = 0
+    records_transformed = 0
+    attempted_loaded = 0
+    current_records = 0
+
+    status = "FAILED"
+    error_message = ""
+
+    engine = None
+
+    logger.info("=" * 60)
+    logger.info("HEALTHCARE ETL PIPELINE STARTED")
+    logger.info("Refresh mode: %s", refresh)
 
     try:
 
-        # Step 1: Test connection
+        # Step 1: Database connection
+        engine = get_database_engine()
+
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
 
-        print("PostgreSQL connection successful.")
+        logger.info("PostgreSQL connection successful.")
 
-        # Step 2: Verify all tables
+        # Step 2: Verify all target tables
         inspector = inspect(engine)
 
         for dataset in DATASETS:
@@ -350,14 +438,16 @@ def run_pipeline(refresh=False):
                     f"Table missing: {table_name}"
                 )
 
-        print("All PostgreSQL tables verified.")
+        logger.info("All PostgreSQL tables verified.")
 
-        # Step 3: One transaction for complete ETL
+        # Step 3: Execute one atomic transaction
         with engine.begin() as connection:
 
             if refresh:
 
-                print("\nWARNING: Refresh mode enabled.")
+                logger.warning(
+                    "Refresh mode enabled. Existing records will be cleared."
+                )
 
                 table_names = ", ".join(
                     f'public."{item["table"]}"'
@@ -371,11 +461,9 @@ def run_pipeline(refresh=False):
                     )
                 )
 
-                print("Existing target records cleared.")
-
             else:
 
-                # Prevent accidental duplicate loading
+                # Protect existing database records
                 for dataset in DATASETS:
 
                     table_name = dataset["table"]
@@ -391,56 +479,180 @@ def run_pipeline(refresh=False):
                         raise ValueError(
                             f"Table {table_name} already contains "
                             f"{count} records. Loading stopped. "
-                            f"Use --refresh only when you intend "
-                            f"to replace existing data."
+                            "Use refresh only when replacement is intended."
                         )
 
-            # Step 4: Extract, transform, validate and load
+            # Step 4: Process all datasets
             for dataset in DATASETS:
 
                 file_name = dataset["file"]
                 table_name = dataset["table"]
 
-                print("\n" + "-" * 50)
-                print(f"Loading {file_name}...")
+                current_records = 0
 
-                # Extract
+                logger.info(
+                    "Processing dataset: %s",
+                    file_name
+                )
+
+                # EXTRACT
                 df = extract_data(file_name)
 
-                # Transform
+                extracted_count = len(df)
+                records_extracted += extracted_count
+
+                current_records = extracted_count
+
+                logger.info(
+                    "Extracted %s records from %s",
+                    extracted_count,
+                    file_name
+                )
+
+                # TRANSFORM
                 df = transform_data(
                     df,
                     table_name
                 )
 
-                # Validate
+                transformed_count = len(df)
+                records_transformed += transformed_count
+
+                current_records = transformed_count
+
+                logger.info(
+                    "Transformed %s records for %s",
+                    transformed_count,
+                    table_name
+                )
+
+                # VALIDATE
                 df = validate_table_structure(
                     connection,
                     table_name,
                     df
                 )
 
-                # Load
-                load_data(
+                # LOAD
+                loaded_count = load_data(
                     connection,
                     df,
                     table_name
                 )
 
-        # Transaction commits automatically here
-        print("\n" + "=" * 50)
-        print("HEALTHCARE ETL PIPELINE COMPLETED SUCCESSFULLY!")
-        print("=" * 50)
+                attempted_loaded += loaded_count
+
+                logger.info(
+                    "Loaded %s records into %s",
+                    loaded_count,
+                    table_name
+                )
+
+                current_records = 0
+
+        # Transaction committed successfully
+        status = "SUCCESS"
+
+        logger.info(
+            "HEALTHCARE ETL PIPELINE COMPLETED SUCCESSFULLY"
+        )
 
     except Exception as error:
 
-        print("\nETL PIPELINE FAILED!")
-        print(f"Error: {error}")
+        error_message = str(error)
 
-        raise
+        logger.exception(
+            "ETL PIPELINE FAILED: %s",
+            error_message
+        )
 
     finally:
-        engine.dispose()
+
+        if engine is not None:
+            engine.dispose()
+
+        duration = round(
+            time.perf_counter() - start_time,
+            2
+        )
+
+        # If the transaction fails, none of its inserts are committed.
+        if status == "SUCCESS":
+            records_loaded = attempted_loaded
+            failed_records = 0
+        else:
+            records_loaded = 0
+            failed_records = (
+                attempted_loaded + current_records
+            )
+
+        report = {
+            "run_timestamp": run_timestamp,
+            "status": status,
+            "duration_seconds": duration,
+            "records_extracted": records_extracted,
+            "records_transformed": records_transformed,
+            "records_loaded": records_loaded,
+            "failed_records": failed_records,
+            "refresh_mode": refresh,
+            "error_message": error_message
+        }
+
+        write_execution_report(report)
+
+        logger.info("ETL EXECUTION SUMMARY")
+        logger.info("Status: %s", status)
+        logger.info("Records extracted: %s", records_extracted)
+        logger.info("Records transformed: %s", records_transformed)
+        logger.info("Records committed: %s", records_loaded)
+        logger.info("Failed/rolled-back records: %s", failed_records)
+        logger.info("Execution duration: %s seconds", duration)
+
+        logger.info("=" * 60)
+
+    if status == "FAILED":
+        raise RuntimeError(
+            f"ETL pipeline failed: {error_message}"
+        )
+
+    return report
+
+# --------------------------------------------------
+# WRITE ETL EXECUTION REPORT
+# --------------------------------------------------
+
+def write_execution_report(report):
+
+    fieldnames = [
+        "run_timestamp",
+        "status",
+        "duration_seconds",
+        "records_extracted",
+        "records_transformed",
+        "records_loaded",
+        "failed_records",
+        "refresh_mode",
+        "error_message"
+    ]
+
+    file_exists = REPORT_FILE.exists()
+
+    with open(
+        REPORT_FILE,
+        mode="a",
+        newline="",
+        encoding="utf-8"
+    ) as file:
+
+        writer = csv.DictWriter(
+            file,
+            fieldnames=fieldnames
+        )
+
+        if not file_exists or REPORT_FILE.stat().st_size == 0:
+            writer.writeheader()
+
+        writer.writerow(report)
 
 
 # --------------------------------------------------
