@@ -115,6 +115,38 @@ CHECKS = [
     }
 ]
 
+def calculate_quality_score(report_df):
+
+    if report_df.empty:
+        return 0.0
+
+    total_checks = len(report_df)
+
+    passed_checks = int(
+        (report_df["Status"] == "PASS").sum()
+    )
+
+    quality_score = (
+        passed_checks / total_checks
+    ) * 100
+
+    return round(quality_score, 2)
+
+# def calculate_quality_score(report_df):
+    
+#     if report_df.empty:
+#         return 0.0
+    
+#     total_checks = len(report_df)
+    
+#     passed_checks = int (
+#         (report_df["Status"]) == "PASS".sum()
+#     )
+    
+#     return round(
+#         (passed_checks / total_checks * 100 , 2)
+#     )
+
 def run_quality_checks():
 
     print("\nHEALTHCARE DATA QUALITY CHECK STARTED")
@@ -161,10 +193,7 @@ def run_quality_checks():
         )
         failed_checks = total_checks - passed_checks
 
-        quality_score = (
-            passed_checks / total_checks * 100
-            if total_checks else 0
-        )
+        quality_score = calculate_quality_score(report_df)
 
         # Save CSV report
         report_path = REPORT_DIR / "data_quality_report.csv"
